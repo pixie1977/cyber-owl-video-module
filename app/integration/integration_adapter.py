@@ -47,8 +47,8 @@ class PeriodicFacesDataSender:
 
                 status = None
                 # Отправляем данные
-                async with PostClient(self.url) as client:
-                    status = await client.post_json(json=faces_data)
+                client = PostClient(self.url)
+                status = await client.send_json(data=faces_data)
 
                 if len(faces_data) > 0:
                     log.info(f"Результат отправки данных: {status}")

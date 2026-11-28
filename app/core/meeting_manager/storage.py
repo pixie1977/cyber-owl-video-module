@@ -30,6 +30,8 @@ class FaceStorage:
         self._faiss_uuids = []
         self._faiss_types = []
         self._faiss_dirty = True
+        self._known_faiss_index = None  # Отдельный кэшированный индекс для known
+        self._known_faiss_dirty = True
         self._load()
         
         # Синхронизируем known-лица из .npy файлов
@@ -43,9 +45,7 @@ class FaceStorage:
             except Exception as e:
                 log.error(f"Failed to sync known faces from npy: {e}")
 
-    @property
-    def __class__(self):
-        return super().__class__
+
 
     def _load(self):
         """Загрузка данных из JSON файла."""
@@ -207,13 +207,42 @@ class FaceStorage:
         del all_embeddings
         gc.collect()
 
+    def _build_known_faiss_index(self):
+        """Строит/обновляет кэшированный FAISS индекс для known-лиц."""
+        if not self._known_faiss_dirty:
+            return
+        
+        import faiss
+        
+        if not self.known_faces:
+            self._known_faiss_index = None
+            self._known_faiss_dirty = False
+            log.warning("Known FAISS index: no known faces to build index")
+            return
+        
+        known_embs = []
+        self._faiss_uuids.clear()
+        self._faiss_types.clear()
+        
+        for uuid_, data in self.known_faces.items():
+            emb = self._base64_to_embedding(data["embedding"])
+            known_embs.append(emb)
+            self._faiss_uuids.append(uuid_)
+            self._faiss_types.append("known")
+        
+        dim = known_embs[0].shape[0]
+        self._known_faiss_index = faiss.IndexFlatIP(dim)
+        self._known_faiss_index.add(np.array(known_embs).astype('float32'))
+        self._known_faiss_dirty = False
+        log.info(f"Known FAISS index rebuilt: {len(known_embs)} vectors")
+
     def find_similar_face(self, embedding: np.ndarray, tolerance: float = 0.75) -> Optional[tuple[str, str]]:
         """
         Поиск похожего лица в базе с кэшированным FAISS индексом.
         Приоритизирует known-лица над unknown.
         
         Алгоритм:
-        1. Сначала ищем known-лица СРЕДИ ВСЕХ known-лиц с мягким порогом (0.65)
+        1. Ищем known-лица через кэшированный known-индекс (порог 0.55)
         2. Если не нашли — ищем среди всех с основным порогом (0.75)
         3. Приоритет: known-лица всегда выше unknown
         
@@ -221,22 +250,20 @@ class FaceStorage:
         """
         import faiss
         
-        # Фаза 1: ищем known-лица СРЕДИ ВСЕХ known-лиц
-        if self.known_faces:
-            known_embs = []
-            known_uuids = []
-            
-            for uuid_, data in self.known_faces.items():
-                emb = self._base64_to_embedding(data["embedding"])
-                known_embs.append(emb)
-                known_uuids.append(uuid_)
-            
-            dim = known_embs[0].shape[0]
-            known_index = faiss.IndexFlatIP(dim)
-            known_index.add(np.array(known_embs).astype('float32'))
-            
+        # Фаза 1: ищем known-лица через кэшированный индекс
+        self._build_known_faiss_index()
+        
+        if self._known_faiss_index is not None:
             query_emb = embedding.reshape(1, -1).astype('float32')
-            distances, indices = known_index.search(query_emb, k=len(known_embs))
+            distances, indices = self._known_faiss_index.search(query_emb, k=len(self.known_faces))
+            
+            # Debug: показываем топ-3 known scores
+            known_scores = []
+            for i in range(len(indices[0])):
+                score = distances[0][i]
+                known_scores.append((self._faiss_types[i], score))
+            known_scores.sort(key=lambda x: x[1], reverse=True)
+            log.info(f"Known search: top scores = {known_scores[:3]}")
             
             best_known = None
             known_threshold = 0.55
@@ -245,11 +272,13 @@ class FaceStorage:
                 score = distances[0][i]
                 if score > known_threshold:
                     if best_known is None or score > best_known[0]:
-                        best_known = (score, known_uuids[indices[0][i]])
+                        best_known = (score, self._faiss_uuids[indices[0][i]])
             
             if best_known:
-                log.debug(f"Match found (known): score={best_known[0]:.3f}, uuid={best_known[1][:8]}")
+                log.info(f"Match found (known): score={best_known[0]:.3f}, uuid={best_known[1][:8]}")
                 return (best_known[1], "known")
+            else:
+                log.info(f"No known match: best score={known_scores[0][1]:.3f} < threshold={known_threshold}")
 
         # Фаза 2: ищем среди всех с основным порогом
         self._build_faiss_index()
@@ -291,8 +320,23 @@ class FaceStorage:
         return None
 
     def _mark_dirty(self):
-        """Помечает индекс как устаревший."""
+        """Помечает индексы как устаревшие."""
         self._faiss_dirty = True
+        self._known_faiss_dirty = True
+
+    def debug_similarity(self, query_emb: np.ndarray) -> list:
+        """Отладка: показывает cosine similarity с каждым known-лицом."""
+        results = []
+        for uuid_, data in self.known_faces.items():
+            known_emb = self._base64_to_embedding(data["embedding"])
+            score = np.dot(query_emb, known_emb)
+            results.append({
+                "name": data["name"],
+                "uuid": uuid_[:8],
+                "score": float(score)
+            })
+        results.sort(key=lambda x: x["score"], reverse=True)
+        return results
 
     def sync_known_faces_from_npy(self, embeddings_dir: str) -> List[str]:
         """
@@ -304,9 +348,14 @@ class FaceStorage:
         Возвращает список добавленных/обновлённых имён.
         """
         added_names = []
+        updated_names = []
         
         # Собираем эмбеддинги из .npy файлов
         npy_files = sorted(glob.glob(os.path.join(embeddings_dir, "*.npy")))
+        
+        if not npy_files:
+            log.warning(f"No .npy files found in {embeddings_dir}")
+            return []
         
         # Группируем по имени: {"мастер": [emb1, emb2, ...]}
         name_embeddings: Dict[str, List[np.ndarray]] = {}
@@ -318,16 +367,13 @@ class FaceStorage:
             
             # Проверяем формат name-idx.npy
             parts = name.rsplit("-", 1)
-            if len(parts) != 2:
-                continue
+            if len(parts) == 2 and parts[1].isdigit():
+                # Формат: "мастер-1" -> username="мастер"
+                username = parts[0]
+            else:
+                # Формат: "мастер.npy" (без idx) -> username="мастер"
+                username = name
             
-            username, idx_str = parts
-            
-            # Проверяем, что idx — число
-            if not idx_str.isdigit():
-                continue
-            
-            # Группируем по имени без idx: "мастер-1" -> "мастер"
             if username not in name_embeddings:
                 name_embeddings[username] = []
             name_embeddings[username].append(np.load(filepath))
@@ -347,6 +393,7 @@ class FaceStorage:
                 # Лицо уже есть — обновляем эмбеддинг
                 existing_uuid = next(iter(known_by_name))
                 self.known_faces[existing_uuid]["embedding"] = self._embedding_to_base64(avg_embedding)
+                updated_names.append(username)
                 log.debug(f"Updated known face '{username}' (UUID {existing_uuid[:8]})")
             else:
                 # Добавляем новое known-лицо
@@ -362,10 +409,12 @@ class FaceStorage:
                 added_names.append(username)
                 log.info(f"Added known face '{username}' from {len(embeddings)} embeddings")
         
-        if added_names:
+        if added_names or updated_names:
             self._save()
-        self._mark_dirty()
-        return added_names
+            self._mark_dirty()
+            log.info(f"Sync complete: {len(added_names)} added, {len(updated_names)} updated")
+        
+        return added_names + updated_names
 
     def remove_similar_unknown_faces(self, query_embedding: np.ndarray, 
                                       similarity_threshold: float = 0.85,

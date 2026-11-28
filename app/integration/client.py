@@ -14,8 +14,32 @@ HTTP_TIMEOUT = 5
 
 class PostClient:
     """
-    Асинхронный post-клиент для работы с API.
+    Асинхронный post-клиент с ПЕРСЫЛЬНОЙ сессией.
+    Создаёт сессию один раз и переиспользует её для всех запросов.
     """
+
+    _shared_session: Optional[aiohttp.ClientSession] = None
+    _lock: Optional[asyncio.Lock] = None
+
+    @classmethod
+    async def _get_session(cls) -> aiohttp.ClientSession:
+        """Возвращает единую сессию для всех запросов."""
+        if cls._shared_session is None or cls._shared_session.closed:
+            if cls._lock is None:
+                cls._lock = asyncio.Lock()
+            async with cls._lock:
+                # Double-check после получения блокировки
+                if cls._shared_session is None or cls._shared_session.closed:
+                    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT)
+                    cls._shared_session = aiohttp.ClientSession(timeout=timeout)
+        return cls._shared_session
+
+    @classmethod
+    async def close_session(cls):
+        """Закрывает общую сессию."""
+        if cls._shared_session and not cls._shared_session.closed:
+            await cls._shared_session.close()
+            cls._shared_session = None
 
     def __init__(self, url: str):
         """
@@ -24,22 +48,6 @@ class PostClient:
         :param url: URL сервера.
         """
         self.url = url
-        self.session: Optional[aiohttp.ClientSession] = None
-
-    async def __aenter__(self) -> "PostClient":
-        """
-        Контекстный менеджер: открывает сессию.
-        """
-        timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT)
-        self.session = aiohttp.ClientSession(timeout=timeout)
-        return self
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        """
-        Контекстный менеджер: закрывает сессию.
-        """
-        if self.session:
-            await self.session.close()
 
     async def post(self, text: str) -> bool:
         """
@@ -48,13 +56,10 @@ class PostClient:
         :param text: текст для отправки.
         :return: True, если запрос успешен.
         """
-        if not self.session:
-            print("❌ Сессия не открыта. Используйте контекстный менеджер.")
-            return False
-
         try:
-            async with self.session.post(
-                f"{self.url}",
+            session = await self._get_session()
+            async with session.post(
+                self.url,
                 json={"text": text}
             ) as resp:
                 return resp.status == 200
@@ -62,23 +67,20 @@ class PostClient:
             print(f"❌ Ошибка при отправке текста: {e}")
             return False
 
-    async def post_json(self, json: dict) -> bool:
+    async def send_json(self, data: dict) -> bool:
         """
-        Отправляет текстовую строку на сервер через POST-запрос.
+        Отправляет JSON на сервер через POST-запрос.
 
-        :param json:
+        :param data: JSON данные для отправки.
         :return: True, если запрос успешен.
         """
-        if not self.session:
-            print("❌ Сессия не открыта. Используйте контекстный менеджер.")
-            return False
-
         try:
-            async with self.session.post(
-                f"{self.url}",
-                json=json
+            session = await self._get_session()
+            async with session.post(
+                self.url,
+                json=data
             ) as resp:
                 return resp.status == 200
         except Exception as e:
-            print(f"❌ Ошибка при отправке текста: {e}")
+            print(f"❌ Ошибка при отправке данных: {e}")
             return False

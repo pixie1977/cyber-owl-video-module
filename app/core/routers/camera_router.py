@@ -169,31 +169,44 @@ def init_camera(register: bool = False) -> None:
         if cap is not None and cap.isOpened():
             return
     
-    # Используем DirectShow (CAP_DSHOW) вместо MSMF — стабильнее на Windows
-    backend = cv2.CAP_DSHOW
+    # Пробуем несколько бэкендов для максимальной совместимости
+    backends = [
+        (cv2.CAP_DSHOW, "DirectShow"),
+        (cv2.CAP_MSMF, "MSMF"),
+        (cv2.CAP_ANY, "ANY"),
+    ]
     
-    new_cap = cv2.VideoCapture(0, backend)
-    new_cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    new_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    new_cap.set(cv2.CAP_PROP_FPS, 15)
+    for backend, name in backends:
+        try:
+            new_cap = cv2.VideoCapture(0, backend)
+            new_cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            new_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            new_cap.set(cv2.CAP_PROP_FPS, 15)
+            
+            # Пробуем захватить кадр
+            ret, test_frame = new_cap.read()
+            
+            if ret and test_frame is not None:
+                logger.info(f"OpenCV camera initialized ({name})")
+                
+                # Сохраняем в нужную глобальную переменную
+                if register:
+                    cap_register = new_cap
+                else:
+                    cap = new_cap
+                return
+            else:
+                new_cap.release()
+                logger.debug(f"Backend {name} failed, trying next...")
+        except Exception as e:
+            logger.debug(f"Backend {name} error: {e}")
+            continue
     
-    if not new_cap.isOpened():
-        logger.error("Failed to open camera via OpenCV (DirectShow)")
-        return
-    
-    logger.info("OpenCV camera initialized (DirectShow)")
-    
-    # Сохраняем в нужную глобальную переменную
-    if register:
-        cap_register = new_cap
-    else:
-        cap = new_cap
+    logger.error("Failed to open camera via any OpenCV backend")
 
 
 def get_frame() -> Optional[bytes]:
-    """Захватывает и кодирует один кадр с меткой времени.
-    Оптимизирован для MJPEG: минимум операций на кадр.
-    """
+    """Захватывает кадр из буфера (безопасно для многопоточности)."""
     global cap, camera_source
 
     # === Jetson ===
@@ -217,17 +230,12 @@ def get_frame() -> Optional[bytes]:
             return None
     # === OpenCV ===
     else:
-        init_camera()
-        with cam_lock:
-            if cap is None or not cap.isOpened():
-                logger.warning("OpenCV camera not available")
+        # Используем буфер, обновлённый потоком capture_thread
+        with face_buffer["lock"]:
+            frame = face_buffer["frame"].copy() if face_buffer["frame"] is not None else None
+            if frame is None:
+                logger.warning("Frame not available in face_buffer")
                 return None
-            ret, img = cap.read()
-            if not ret or img is None:
-                return None
-            frame = img
-            # Уменьшаем разрешение для MJPEG
-            frame = cv2.resize(frame, (480, 360))
 
     # Кодируем в JPEG (быстро, без дополнительных операций)
     success, jpg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
@@ -263,18 +271,14 @@ def get_faces_json() -> tuple[list[Any], bool]:
         except Exception as e:
             logger.warning(f"Failed to capture via jetson_utils: {e}")
     else:
-        # Fallback: OpenCV
-        init_camera()
-        with cam_lock:  # Защищаем cap.read() от MJPEG-потока
-            if cap is not None and cap.isOpened():
-                ret, frame = cap.read()
-                capture_ms = (time.time() - capture_start) * 1000
-                if not ret:
-                    frame = None
-                else:
-                    logger.debug(f"Captured OpenCV frame in {capture_ms:.0f}ms")
+        # Fallback: OpenCV — используем буфер от capture_thread_func
+        with face_buffer["lock"]:
+            frame = face_buffer["frame"].copy() if face_buffer["frame"] is not None else None
+            capture_ms = (time.time() - capture_start) * 1000
+            if frame is None:
+                logger.warning("Frame not available in face_buffer")
             else:
-                logger.warning("OpenCV camera not available")
+                logger.debug(f"Captured OpenCV frame from buffer in {capture_ms:.0f}ms")
 
     if frame is None:
         logger.warning("Failed to capture frame from any source")
@@ -308,7 +312,7 @@ def get_faces_json() -> tuple[list[Any], bool]:
             "bbox": bbox.tolist(),
             "confidence": float(face.get("confidence", 0.0)),
             "age": face.get("age"),
-            "sex": face.get("sex")
+            "sex": face.sex
         })
 
     # Логирование обнаруженных лиц
@@ -362,6 +366,13 @@ mjpeg_buffer = {
     "lock": threading.Lock()
 }
 
+# === Буфер для get_faces_json (отдельный поток захвата) ===
+face_buffer = {
+    "frame": None,
+    "timestamp": 0,
+    "lock": threading.Lock()
+}
+
 
 def generate_mjpeg_stream():
     """Генератор MJPEG-потока. Использует общий буфер кадра."""
@@ -402,12 +413,50 @@ def update_mjpeg_buffer():
         time.sleep(0.2)  # ~5 FPS
 
 
+def capture_thread_func():
+    """Фоновый поток: захватывает кадры и обновляет face_buffer.
+    
+    Единственный поток, который вызывает cap.read() — безопасно для многопоточности.
+    """
+    global cap
+    
+    while True:
+        try:
+            init_camera()
+            with cam_lock:
+                if cap is None or not cap.isOpened():
+                    time.sleep(0.2)
+                    continue
+                ret, img = cap.read()
+            
+            if not ret or img is None:
+                time.sleep(0.1)
+                continue
+            
+            # Уменьшаем разрешение для MJPEG
+            frame = cv2.resize(img, (480, 360))
+            
+            # Обновляем буфер
+            with face_buffer["lock"]:
+                face_buffer["frame"] = frame
+                face_buffer["timestamp"] = time.time()
+        except Exception as e:
+            logger.error(f"capture_thread_func error: {e}")
+            time.sleep(0.5)
+
+
 @router.on_event("startup")
 async def startup_event() -> None:
     """Инициализация модели face_analysis и запуск потока (Jetson или OpenCV)."""
     global stream_thread
 
     update_embeddings()
+    
+    # Запускаем поток захвата кадров (только для OpenCV)
+    if not USE_JETSON_CAMERA:
+        capture_thread = threading.Thread(target=capture_thread_func, daemon=True)
+        capture_thread.start()
+        logger.info("Capture thread started")
 
     # Запускаем фоновый поток для обновления MJPEG буфера
     mjpeg_thread = threading.Thread(target=update_mjpeg_buffer, daemon=True)
@@ -691,13 +740,63 @@ async def register_face(request: RegisterFaceRequest):
 
     logger.info(f"Successfully registered user '{username}' with {len(saved_files)} embeddings")
 
-    update_embeddings()
+    # Обновляем known-индекс FaceStorage
+    meeting_manager.storage._known_faiss_dirty = True
+    meeting_manager.storage._faiss_dirty = True
 
     return {
         "success": True,
         "message": f"User '{username}' registered successfully",
         "embeddings_saved": saved_files,
         "count": len(saved_files)
+    }
+
+
+@router.get("/debug-known-similarity")
+async def debug_known_similarity():
+    """
+    Отладка: показывает cosine similarity между known-лицами и последним кадром.
+    """
+    if face_app is None:
+        return {"error": "Face analysis model not initialized"}
+    
+    # Захватываем кадр
+    frame_bytes = get_frame()
+    if frame_bytes is None:
+        return {"error": "No frame available"}
+    
+    arr = np.frombuffer(frame_bytes, np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        return {"error": "Failed to decode frame"}
+    
+    rgb_frame = cv2.cvtColor(cv2.resize(frame, (640, 480)), cv2.COLOR_BGR2RGB)
+    faces = face_app.get(rgb_frame)
+    
+    if not faces:
+        return {"error": "No face detected in frame"}
+    
+    query_emb = faces[0].normed_embedding
+    
+    # Вычисляем similarity с каждым known-лицом
+    similarities = []
+    for uuid_, data in meeting_manager.storage.known_faces.items():
+        known_emb = meeting_manager.storage._base64_to_embedding(data["embedding"])
+        score = np.dot(query_emb, known_emb)
+        similarities.append({
+            "name": data["name"],
+            "uuid": uuid_[:8],
+            "score": float(score)
+        })
+    
+    similarities.sort(key=lambda x: x["score"], reverse=True)
+    
+    return {
+        "query_face": {
+            "bbox": faces[0].bbox.tolist(),
+            "confidence": float(faces[0].get("confidence", 0))
+        },
+        "known_similarities": similarities
     }
 
 

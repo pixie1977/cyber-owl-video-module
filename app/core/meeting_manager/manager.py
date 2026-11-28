@@ -181,20 +181,20 @@ class MeetingManager:
 
         async def _send():
             try:
-                async with PostClient(self.llm_url) as client:
-                    success = await client.post(text=notification["text"])
-                    if success:
-                        log.info(f"Notification sent: {notification['text']}")
-                        self._notification_queue.pop(0)
-                        # Отправляем следующее
-                        self._send_next_notification()
-                    else:
-                        log.error(f"Failed to send notification: {notification['text']}")
+                client = PostClient(self.llm_url)
+                success = await client.post(text=notification["text"])
+                if success:
+                    log.info(f"Notification sent: {notification['text']}")
+                    self._notification_queue.pop(0)
+                    # Отправляем следующее
+                    self._send_next_notification()
+                else:
+                    log.error(f"Failed to send notification: {notification['text']}")
             except Exception as e:
                 log.error(f"Error sending notification: {e}")
                 # Пробуем ещё раз через 5 секунд
-                import asyncio
-                asyncio.get_event_loop().call_later(5, self._send_next_notification)
+                await asyncio.sleep(5)
+                self._send_next_notification()
 
         # Используем текущий event loop или создаём новый
         try:
