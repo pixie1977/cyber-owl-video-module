@@ -9,7 +9,6 @@ import gc
 import glob
 import logging
 import os
-import re
 import threading
 import time
 from datetime import datetime
@@ -20,7 +19,6 @@ import faiss
 import numpy as np
 from fastapi import APIRouter, Request, Response, HTTPException, status
 from fastapi.responses import HTMLResponse, StreamingResponse
-from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from app.config.config import settings
@@ -41,13 +39,11 @@ output_stream: Optional['jetson_utils.videoOutput'] = None
 camera_source: Optional['jetson_utils.videoSource'] = None
 stream_thread: Optional[threading.Thread] = None
 
-# Блокировка и VideoCapture для OpenCV
+# Блокировки и VideoCapture для OpenCV
 lock = threading.Lock()
 face_lock = threading.RLock()  # Для защиты face_app, faiss_index, db_names_local
 cam_lock = threading.Lock()  # Для защиты camera_source.Capture() из MJPEG и WebRTC
 cap = None
-cap_register = None  # Отдельная камера для регистрации
-camera_initialized = False
 face_app = None  # Модель face_analysis
 faiss_index = None
 
@@ -57,9 +53,6 @@ try:
     USE_JETSON_CAMERA = True
 except ImportError:
     logger.warning("Module jetson_utils not found. Using OpenCV fallback.")
-
-# --- Ленивая инициализация шаблонов ---
-_templates: Optional[Jinja2Templates] = None
 
 
 # Загрузка базы эмбеддингов
@@ -102,28 +95,6 @@ def update_embeddings():
             logger.warning("No embeddings found in 'embeddings/' directory.")
             faiss_index = None
 
-def get_templates() -> Jinja2Templates:
-    """
-    Ленивая инициализация Jinja2Templates.
-    Очищает кэш, чтобы избежать ошибок вроде 'unhashable type: dict'.
-    """
-    global _templates
-    if _templates is None:
-        doc_root = settings.CAMERA_DOC_ROOT
-        if not doc_root:
-            raise RuntimeError("CAMERA_DOC_ROOT is not set in settings")
-        if not os.path.exists(doc_root):
-            raise RuntimeError(f"Template directory does not exist: {doc_root}")
-
-        _templates = Jinja2Templates(directory=doc_root)
-
-        if hasattr(_templates.env, "cache") and _templates.env.cache is not None:
-            _templates.env.cache.clear()
-            logger.debug("Jinja2 template cache cleared to prevent 'unhashable type' error")
-
-        logger.info(f"Templates initialized: {doc_root}")
-    return _templates
-
 
 # === Pydantic модели для ответа ===
 class FaceDetection(BaseModel):
@@ -151,49 +122,36 @@ class RegisterFaceRequest(BaseModel):
 router = APIRouter(tags=["camera"])
 
 
-def init_camera(register: bool = False) -> None:
-    """Ленивая инициализация OpenCV камеры.
-    
-    :param register: если True, инициализирует отдельную камеру для регистрации
-    """
+def init_camera() -> None:
+    """Ленивая инициализация OpenCV камеры."""
+    global cap
+
     if USE_JETSON_CAMERA:
         return
-    
-    # Определяем, какую камеру инициализировать
-    if register:
-        global cap_register
-        if cap_register is not None and cap_register.isOpened():
-            return
-    else:
-        global cap
-        if cap is not None and cap.isOpened():
-            return
-    
+
+    if cap is not None and cap.isOpened():
+        return
+
     # Пробуем несколько бэкендов для максимальной совместимости
     backends = [
         (cv2.CAP_DSHOW, "DirectShow"),
         (cv2.CAP_MSMF, "MSMF"),
         (cv2.CAP_ANY, "ANY"),
     ]
-    
+
     for backend, name in backends:
         try:
             new_cap = cv2.VideoCapture(0, backend)
             new_cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
             new_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
             new_cap.set(cv2.CAP_PROP_FPS, 15)
-            
+
             # Пробуем захватить кадр
             ret, test_frame = new_cap.read()
-            
+
             if ret and test_frame is not None:
+                cap = new_cap
                 logger.info(f"OpenCV camera initialized ({name})")
-                
-                # Сохраняем в нужную глобальную переменную
-                if register:
-                    cap_register = new_cap
-                else:
-                    cap = new_cap
                 return
             else:
                 new_cap.release()
@@ -201,7 +159,7 @@ def init_camera(register: bool = False) -> None:
         except Exception as e:
             logger.debug(f"Backend {name} error: {e}")
             continue
-    
+
     logger.error("Failed to open camera via any OpenCV backend")
 
 
@@ -613,23 +571,7 @@ async def register_face(request: RegisterFaceRequest):
     """
 
     username = request.username
-    logger.info("register_face step 1 username="+username+"")
-
-    # Валидация username
-    # if not re.match(r'^[a-z][a-z0-9_]{1,29}$', username):
-    #     raise HTTPException(
-    #         status_code=status.HTTP_400_BAD_REQUEST,
-    #         detail="Username must be 1-30 chars: lowercase letters, digits, underscores"
-    #     )
-
-    # Инициализация отдельной камеры для регистрации
-    # init_camera(register=True)
-    # if cap_register is None or not cap_register.isOpened():
-    #     logger.info("register_face step 2 abort")
-    #     raise HTTPException(
-    #         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-    #         detail="Camera not available"
-    #     )
+    logger.info("register_face step 1 username=" + username + "")
 
     logger.info("register_face step 3")
 

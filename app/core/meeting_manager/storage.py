@@ -12,7 +12,7 @@ import base64
 import numpy as np
 from pathlib import Path
 from datetime import datetime
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List
 from app.core.logger import get_logger
 
 log = get_logger(__name__)
@@ -470,46 +470,3 @@ class FaceStorage:
         self._mark_dirty()
         return removed_uuids
 
-    def find_and_remove_similar_unknown(self, query_embedding: np.ndarray,
-                                         similarity_threshold: float = 0.85) -> Optional[str]:
-        """
-        Находит и удаляет наиболее похожее unknown-лицо.
-        Возвращает UUID удалённого лица или None.
-        """
-        if not self.unknown_faces:
-            return None
-        
-        # Собираем unknown-эмбеддинги
-        unknown_embs = []
-        unknown_uuids = []
-        
-        for uuid_, data in self.unknown_faces.items():
-            emb = self._base64_to_embedding(data["embedding"])
-            unknown_embs.append(emb)
-            unknown_uuids.append(uuid_)
-        
-        if not unknown_embs:
-            return None
-        
-        # Строим временный FAISS-индекс
-        dim = unknown_embs[0].shape[0]
-        temp_index = faiss.IndexFlatIP(dim)
-        temp_index.add(np.array(unknown_embs).astype('float32'))
-        
-        # Ищем наиболее похожее
-        query_emb = query_embedding.reshape(1, -1).astype('float32')
-        distances, indices = temp_index.search(query_emb, k=1)
-        
-        score = distances[0][0]
-        idx = indices[0][0]
-        
-        if score > similarity_threshold:
-            uuid_to_remove = unknown_uuids[idx]
-            del self.unknown_faces[uuid_to_remove]
-            log.info(f"Removed similar unknown face (UUID {uuid_to_remove[:8]}) "
-                    f"(score={score:.3f})")
-            self._save()
-            self._mark_dirty()
-            return uuid_to_remove
-        
-        return None

@@ -17,7 +17,7 @@ if sys.stderr.encoding != "utf-8":
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8")
 
 
-if __name__ == "__main__":
+def main() -> None:
     """Запуск Uvicorn-сервера."""
     uvicorn.run(
         app,
@@ -25,3 +25,7 @@ if __name__ == "__main__":
         port=settings.CAMERA_PORT,
         log_level=settings.log_level,
     )
+
+
+if __name__ == "__main__":
+    main()

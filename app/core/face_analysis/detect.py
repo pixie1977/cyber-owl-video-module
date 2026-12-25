@@ -6,7 +6,7 @@ import os
 
 # Абсолютный импорт
 from app.core.face_analysis.core import get_pipeline
-from config.config import settings
+from app.config.config import settings
 
 db_names = []
 db_embeddings = []
@@ -14,7 +14,9 @@ db_embeddings = []
 def update_embeddings():
     global db_names
     global db_embeddings
-    for file in glob.glob("embeddings/*.npy"):
+    db_names.clear()
+    db_embeddings.clear()
+    for file in sorted(glob.glob(f"{settings.EMBEDDINGS_DIR}/*.npy")):
         db_names.append(os.path.basename(file).replace(".npy", ""))
         db_embeddings.append(np.load(file))
 

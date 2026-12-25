@@ -3,9 +3,11 @@ from typing import Optional, Literal
 import os
 import logging
 from pathlib import Path
-from distutils.util import strtobool
 
 from dotenv import load_dotenv
+
+# Значения, трактуемые как истина для булевых переменных окружения
+_TRUE_VALUES = {"1", "true", "t", "yes", "y", "on"}
 
 # Загрузка переменных окружения
 load_dotenv()
@@ -106,10 +108,12 @@ class Settings:
         value = os.getenv(key)
         if value is None:
             return default
-        try:
-            return bool(strtobool(value.strip().lower()))
-        except ValueError:
-            raise ValueError(f"Переменная '{key}' должна быть 'true' или 'false', получено: {value}")
+        normalized = value.strip().lower()
+        if normalized in _TRUE_VALUES:
+            return True
+        if normalized in {"0", "false", "f", "no", "n", "off"}:
+            return False
+        raise ValueError(f"Переменная '{key}' должна быть 'true' или 'false', получено: {value}")
 
     def _get_path(self, key: str, default: Path = None) -> Path:
         value = os.getenv(key)

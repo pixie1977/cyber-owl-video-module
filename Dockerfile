@@ -28,7 +28,7 @@ COPY . .
 RUN chmod +x /app/start.sh
 
 # Открываем порт
-EXPOSE $TTS_PORT
+EXPOSE $CAMERA_PORT
 
 # Точка входа
 CMD ["/app/start.sh"]

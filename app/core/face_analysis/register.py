@@ -12,7 +12,7 @@ project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..
 sys.path.insert(0, project_root)
 
 from app.core.face_analysis.core import get_pipeline
-from config.config import settings
+from app.config.config import settings
 
 # Настройка логгера
 logger = logging.getLogger("register_logger")
@@ -55,6 +55,7 @@ def get_frame() -> Optional[bytes]:
 
     if USE_JETSON_CAMERA:
         img = camera_source.Capture(timeout=1000)
+        ret = img is not None
     else:
         ret, img = cap.read()
     if not ret or img is None:

@@ -25,7 +25,7 @@ setup(
     ],
     entry_points={
         "console_scripts": [
-            "cyber-owl-camera=cyber_owl_video.app:main",
+            "cyber-owl-camera=app.main:main",
         ],
     },
 )
